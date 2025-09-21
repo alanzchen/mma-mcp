@@ -1,0 +1,4 @@
+[submodule "external/wljs-api"]
+	path = external/wljs-api
+	url = https://github.com/WLJSTeam/wljs-api.git
+	branch = base

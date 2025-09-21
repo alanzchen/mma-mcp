@@ -1,26 +1,24 @@
 # Mathematica MCP Server
 
-This project implements a [Model Context Protocol](https://modelcontextprotocol.io/) server that proxies Wolfram Language evaluations through a local Mathematica web API. A companion Wolfram Language script (`server.m`) hosts the HTTP endpoints; the Python server focuses on MCP transport, tool surface, and error handling. The code is built with [FastMCP](https://gofastmcp.com/) and managed by [uv](https://docs.astral.sh/uv/) for reproducible Python tooling.
+This project implements a [Model Context Protocol](https://modelcontextprotocol.io/) server that mirrors the WLJS Notebook API exposed by a Wolfram Language runtime. The HTTP surface is documented in [`openapi.yaml`](openapi.yaml); the Python layer focuses on MCP transport, tool orchestration, and error translation. The code is built with [FastMCP](https://gofastmcp.com/) and managed by [uv](https://docs.astral.sh/uv/) for reproducible tooling.
 
 ## Features
 
-- `execute_mathematica` proxies arbitrary Wolfram Language code to the `/api` endpoint with flexible output formatting (text, LaTeX, InputForm)
-- Notebook tooling (`list_notebooks`, `create_notebook`, `insert_cell_after`, `update_cell`, `delete_cell`, `execute_cell`, `export_notebook_json`) delegates to the HTTP helpers exposed by `server.m`
-- All tools surface rich MCP content blocks with structured JSON metadata for downstream agents
-- Connectivity, timeout, and evaluation failures map to deterministic JSON-RPC error codes for fast diagnosis
-- Reusable `check_health` helper verifies the Mathematica bridge before expensive work begins
+- Complete WLJS tool surface: readiness checks, notebook + cell management (including `add_cells_batch`), kernel lifecycle, transaction orchestration, extension discovery, and Wolfram Alpha proxying
+- Structured MCP results wrap scalar responses (ids, booleans, status messages) into predictable dictionaries for downstream agents
+- HTTP error handling maps WLJS failures to deterministic MCP error codes while preserving server-provided details
+- Reusable `check_health` helper verifies the WLJS bridge before expensive work begins
+- Embedded `external/wljs-api` submodule tracks the upstream REST reference used to generate our OpenAPI contract
 
 ## Prerequisites
 
 - Python managed via uv (see `pyproject.toml` for the pinned toolchain)
-- A local Mathematica kernel running `server.m` (or equivalent) which exposes:
-  - `GET /api?exp=<expression>` for raw evaluation
-  - Helper endpoints such as `/listNotebooks`, `/createNotebook`, `/updateCell`, etc.
-  - Default URL base `http://localhost:3000` with evaluation endpoint at `http://localhost:3000/api`
+- A local Mathematica kernel (or WLJS bridge) hosting the endpoints documented in `openapi.yaml`, typically listening on `http://127.0.0.1:20560`
 
 ## Setup
 
 ```bash
+git submodule update --init --recursive
 uv sync --extra dev
 ```
 
@@ -60,11 +58,17 @@ Claude Desktop can load this server over the STDIO transport. Follow the [FastMC
 
    The `--with` flags ensure Claude Desktop creates an isolated environment with the packages the server needs. Add more dependencies if you extend the project.
 3. Restart Claude Desktop completely. A hammer icon (🔨) in the composer indicates the MCP tools loaded successfully.
-4. Open a chat with Claude and run a test call, e.g. `execute_mathematica` with `2 + 2`, to verify the connection.
+4. Open a chat with Claude and run a test call (e.g. `ready` or `list_notebooks`) to verify the connection.
 
 > Tip: you can instead maintain a `fastmcp.json` file alongside this project and pass it to `fastmcp install claude-desktop fastmcp.json` for declarative dependency and environment management.
 
-If the Mathematica HTTP bridge is not listening on the default `http://localhost:3000/api`, set the `MATHEMATICA_MCP_BASE_URL` environment variable in Claude Desktop's MCP configuration. The server derives the sibling notebook endpoints from this base URL automatically.
+If the Mathematica HTTP bridge is not listening on the default `http://127.0.0.1:20560`, set the `MATHEMATICA_MCP_BASE_URL` environment variable in Claude Desktop's MCP configuration. The server derives every endpoint from this base URL.
+
+## Notebook Content Tips
+
+- WLJS detects cell formats from the first line. Prefix the content with markers such as `.md`, `.latex`, or `.mermaid` (for example, `.md\n# Heading`) to switch renderers.
+- Cells without a prefix are interpreted as Wolfram Language code.
+- Cell evaluation is asynchronous; poll `list_cells` after `evaluate_cell`, `add_cell`, or `add_cells_batch` to observe WLJS-assigned identifiers and generated output.
 
 
 ## Configuration
@@ -73,9 +77,9 @@ Environment variables prefixed with `MATHEMATICA_MCP_` allow for runtime customi
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MATHEMATICA_MCP_BASE_URL` | `http://localhost:3000/api` | Full URL to the Mathematica evaluation endpoint (`/api`) |
-| `MATHEMATICA_MCP_REQUEST_TIMEOUT_SECONDS` | `10.0` | Request timeout when calling the web server |
-| `MATHEMATICA_MCP_HEALTH_TIMEOUT_SECONDS` | `3.0` | Timeout used for lightweight health checks |
+| `MATHEMATICA_MCP_BASE_URL` | `http://127.0.0.1:20560` | Base URL to the WLJS API root |
+| `MATHEMATICA_MCP_REQUEST_TIMEOUT_SECONDS` | `10.0` | Request timeout when calling the WLJS API |
+| `MATHEMATICA_MCP_HEALTH_TIMEOUT_SECONDS` | `3.0` | Timeout used for lightweight readiness checks |
 
 ## Development Notes
 
@@ -85,14 +89,15 @@ Environment variables prefixed with `MATHEMATICA_MCP_` allow for runtime customi
 
 ## Testing
 
-We ship both mocked and live FastMCP client tests. The mocked tests use an in-memory client alongside patched `httpx.AsyncClient` to guarantee deterministic results, while the live test talks to a Mathematica web server on `localhost:3000` when available.
+The test suite relies on mocked `httpx.AsyncClient` interactions to exercise the MCP tools deterministically, ensuring every WLJS endpoint is mapped and error handling is covered.
 
 ```bash
 # run the full suite
 uv run --extra dev pytest
 
-# run only integration tests against a running Mathematica server
-uv run --extra dev pytest -k real_server
-```
+# run only a specific test
+uv run --extra dev pytest tests/test_mathematica_mcp.py::test_ready_tool_success
 
-If the Mathematica web server is unreachable, the integration test is automatically skipped.
+# include live WLJS integration tests (requires server at MATHEMATICA_MCP_BASE_URL)
+uv run --extra dev pytest -m real_server
+```

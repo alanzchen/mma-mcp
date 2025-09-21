@@ -1,161 +1,95 @@
-# Mathematica MCP Server Specification (server.m Integration)
+# WLJS MCP Server Specification
 
 ## Overview
 
-The Mathematica MCP server bridges MCP JSON-RPC transport with a Wolfram Language web service powered by the `server.m` script. The Python layer focuses on protocol handling, tool definitions, and error translation while the Wolfram Language runtime owns all notebook‑mutation logic. The default deployment runs entirely on `localhost` and communicates over HTTP.
+The MCP server mirrors the WLJS Notebook API documented in [`openapi.yaml`](openapi.yaml). The Python layer is responsible for:
 
-- **Transport:** JSON-RPC over STDIO (default) or HTTP via FastMCP.
-- **Components:**
-  - FastMCP server (`src/mathematica_mcp/server.py`) implemented in Python.
-  - Wolfram Language HTTP server (`server.m`) which exposes evaluation and notebook helpers.
-- **Security model:** Local-only by default; the bridge executes arbitrary Wolfram Language code.
+- Translating MCP tool calls into HTTP requests against the WLJS API
+- Normalising structured responses for downstream agents
+- Converting transport errors into deterministic MCP error codes
+
+The runtime is designed for local usage: STDIO transport by default with an optional FastMCP HTTP transport. All HTTP calls go through a thin `WljsApiClient` wrapper located in `src/mathematica_mcp/wolfram.py`.
 
 ---
 
-## 1) HTTP Integration Surface
+## 1) HTTP Integration
 
-### 1.1 Base URL Handling
+### 1.1 Base URL
 
-- `MATHEMATICA_MCP_BASE_URL` points at the evaluation endpoint (defaults to `http://localhost:3000/api`).
-- Notebook helper endpoints are derived from the same origin (`http://localhost:3000`) by replacing the trailing path segment.
-- All requests are issued with configurable timeouts (see `settings.request_timeout_seconds`).
+- `MATHEMATICA_MCP_BASE_URL` points at the WLJS API root (default `http://127.0.0.1:20560`).
+- Paths from `openapi.yaml` are appended verbatim using `urljoin`, so either `http://host:port` or `http://host:port/api` works.
 
-### 1.2 Endpoint Summary (provided by `server.m`)
+### 1.2 Request Handling
 
-| Path | Method | Query Parameters | Description |
-| ---- | ------ | ---------------- | ----------- |
-| `/api` | GET | `exp` | Evaluate arbitrary Wolfram Language expression, returning text/image payloads. |
-| `/listNotebooks` | GET | – | Return an array of `<NotebookObject, NotebookUUID>` pairs for open notebooks. |
-| `/createNotebook` | GET | – | Create a new notebook and return its handle/UUID. |
-| `/insertCell` | GET | `notebookUUID`, `afterCellUUID`, `content` | Insert an input cell after a reference cell. |
-| `/updateCell` | GET | `notebookUUID`, `cellUUID`, `content` | Replace the contents of an existing cell. |
-| `/deleteCell` | GET | `notebookUUID`, `cellUUID` | Remove a cell from the notebook. |
-| `/evaluateCell` | GET | `notebookUUID`, `cellUUID` | Ask the front end to evaluate the targeted cell. |
-| `/exportNotebookJSON` | GET | `notebookUUID` | Export notebook cells (metadata + plaintext) as JSON. |
+- All requests are executed via `httpx.AsyncClient` with the timeout configured by `settings.request_timeout_seconds`.
+- Scalar request arguments are converted into the camel-cased JSON body expected by the WLJS service (e.g. `cell_id` → `{ "Cell": "..." }`).
+- Responses are parsed as JSON whenever possible; empty bodies resolve to `None`.
+- Lists and scalar responses are wrapped into dictionaries before returning to FastMCP so that `ToolResult.structured_content` remains a mapping.
 
-All endpoints respond with HTTP `200 OK` on success. Mutation endpoints return a simple status string (e.g. `"Inserted"`, `"Updated"`); failures surface a descriptive string such as `"Notebook not found"` which is propagated as a tool error by the MCP layer.
+### 1.3 Error Mapping
+
+| HTTP Failure | MCP Code | Description |
+| --- | --- | --- |
+| Timeout | `-32002` | WLJS API did not respond within the configured timeout |
+| Connection / DNS / transport error | `-32012` | WLJS API host unreachable |
+| 404 Not Found | `-32012` | Endpoint missing (path drift, server misconfiguration) |
+| 4xx (except 404) | `-32602` | Input validation / bad request; body propagated when present |
+| ≥ 500 | `-32008` | Server-side failure; body propagated when present |
 
 ---
 
 ## 2) MCP Tool Surface
 
-Each MCP tool wraps one of the HTTP endpoints. Structured JSON is returned to the client alongside human-readable content blocks.
+All tools live in `src/mathematica_mcp/server.py`. Each tool delegates to `WljsApiClient` and uses `_tool_result` to create structured responses. Lists are wrapped with domain-specific keys (`routes`, `notebooks`, `cells`, `kernels`, `transactions`, `extensions`). Scalar responses are wrapped with descriptive keys (`request_id`, `notebook_id`, `transaction_hash`, `message`, `success`).
 
-### 2.1 `execute_mathematica`
-
-- **Params:** `{ "code": string, "format": "text" | "latex" | "mathematica" }`
-- **Description:** Sends `code` to `/api?exp=...` after applying the desired output formatting.
-- **Result:**
-  ```json
-  {
-    "type": "text",
-    "format": "text",
-    "result": "4"
-  }
-  ```
-  (or image content when the response type is `"image"`).
-- **Errors:**
-  - `-32002` when the HTTP request times out.
-  - `-32012` when the endpoint is unreachable or missing.
-  - `-32008` when the payload indicates an evaluation failure.
-
-### 2.2 `list_notebooks`
-
-- **Params:** none
-- **Result:**
-  ```json
-  {
-    "success": true,
-    "notebooks": [
-      {"notebook_object": "NotebookObject[123]", "notebook_uuid": "uuid-123"}
-    ]
-  }
-  ```
-
-### 2.3 `create_notebook`
-
-- **Params:** none
-- **Result:**
-  ```json
-  {
-    "success": true,
-    "notebook": {
-      "notebook_object": "NotebookObject[abc]",
-      "notebook_uuid": "uuid-abc"
-    }
-  }
-  ```
-
-### 2.4 `insert_cell_after`
-
-- **Params:** `{ "notebook_uuid": string, "after_cell_uuid": string, "content": string }`
-- **Result:** `{ "success": true, "status": "Inserted", ... }`
-- **Errors:** `-32008` with the response text if the notebook or reference cell cannot be resolved.
-
-### 2.5 `update_cell`
-
-- **Params:** `{ "notebook_uuid": string, "cell_uuid": string, "content": string }`
-- **Result:** `{ "success": true, "status": "Updated", ... }`
-- **Errors:** same as above; the Wolfram response text is promoted to the MCP error message.
-
-### 2.6 `delete_cell`
-
-- **Params:** `{ "notebook_uuid": string, "cell_uuid": string }`
-- **Result:** `{ "success": true, "status": "Deleted", ... }`
-
-### 2.7 `execute_cell`
-
-- **Params:** `{ "notebook_uuid": string, "cell_uuid": string }`
-- **Result:** `{ "success": true, "status": "Evaluated", ... }`
-
-### 2.8 `export_notebook_json`
-
-- **Params:** `{ "notebook_uuid": string }`
-- **Result:**
-  ```json
-  {
-    "success": true,
-    "notebook_uuid": "uuid-123",
-    "cells": [
-      {"ExpressionUUID": "cell-1", "Content": "1+1", ...}
-    ]
-  }
-  ```
+| Tool | WLJS Endpoint | Payload shape | Structured response |
+| --- | --- | --- | --- |
+| `ready` | `POST /api/ready/` | none | `{ "ReadyQ": bool }`
+| `list_api_routes` | `GET /api/` | none | `{ "routes": [...] }`
+| `list_notebook_routes` | `POST /api/notebook/` | none | `{ "routes": [...] }`
+| `list_notebooks` | `POST /api/notebook/list/` | none | `{ "notebooks": [...] }`
+| `create_notebook` | `POST /api/notebook/create/` | none | `{ "request_id": str }`
+| `pull_created_notebook` | `POST /api/notebook/create/pull/` | `{ "Id": str }` | `{ "request_id": str, "notebook_id": str }`
+| `list_cell_routes` | `POST /api/notebook/cells/` | none | `{ "routes": [...] }`
+| `list_cells` | `POST /api/notebook/cells/list/` | `{ "Notebook": str }` | `{ "cells": [...] }`
+| `get_cell` | `POST /api/notebook/cells/get/` | `{ "Cell": str }` | Scalar → `{ "cell_id": str, "data": str }`
+| `get_focused_cell` | `POST /api/notebook/cells/focused/` | `{ "Notebook": str }` | WLJS payload |
+| `set_cell` | `POST /api/notebook/cells/set/` | `{ "Cell": str, "Data": str }` | Scalar → `{ "cell_id": str, "message": str }`
+| `add_cell` | `POST /api/notebook/cells/add/` | `{ "Notebook": str, "Data": str, "After"?: str }` | Scalar → `{ "notebook_id": str, "after_cell_id": str | None, "message": str }`
+| `evaluate_cell` | `POST /api/notebook/cells/evaluate/` | `{ "Cell": str }` | Scalar → `{ "cell_id": str, "message": str }`
+| `delete_cell` | `POST /api/notebook/cells/delete/` | `{ "Cell": str }` | Scalar → `{ "cell_id": str, "message": str }`
+| `list_kernel_routes` | `POST /api/kernels/` | none | `{ "routes": [...] }`
+| `list_kernels` | `POST /api/kernels/list/` | none | `{ "kernels": [...] }`
+| `get_kernel` | `POST /api/kernels/get/` | `{ "Hash": str }` | WLJS payload |
+| `restart_kernel` | `POST /api/kernels/restart/` | `{ "Hash": str }` | Scalar → `{ "kernel_hash": str, "success": bool }`
+| `abort_kernel` | `POST /api/kernels/abort/` | `{ "Hash": str }` | Scalar → `{ "kernel_hash": str, "success": bool }`
+| `list_transaction_routes` | `POST /api/transactions/` | none | `{ "routes": [...] }`
+| `create_transaction` | `POST /api/transactions/create/` | `{ "Kernel": str, "Data": str }` | Scalar → `{ "kernel_hash": str, "transaction_hash": str }`
+| `get_transaction` | `POST /api/transactions/get/` | `{ "Hash": str }` | WLJS payload |
+| `list_transactions` | `POST /api/transactions/list/` | none | `{ "transactions": [...] }`
+| `delete_transaction` | `POST /api/transactions/delete/` | `{ "Hash": str }` | Scalar → `{ "transaction_hash": str, "success": bool }`
+| `get_frontend_object` | `POST /api/frontendobjects/get/` | `{ "UId": str, "Kernel"?: str }` | WLJS payload |
+| `list_extensions` | `POST /api/extensions/list/` | none | `{ "extensions": [...] }`
+| `alpha_request` | `POST /api/alphaRequest/` | `{ "Query": str }` | Scalar → `{ "query": str, "result": str }`
 
 ---
 
-## 3) Error Model
+## 3) Convenience Helpers
 
-| Code | Label | Notes |
-| ---- | ------ | ----- |
-| `-32602` | `InvalidParams` | Input validation (e.g. empty code) handled by Python layer. |
-| `-32002` | `Timeout` | HTTP request exceeded `request_timeout_seconds`. |
-| `-32008` | `EvaluationFailed` | Wolfram server returned a failure string or an unexpected payload. |
-| `-32012` | `WebServerUnavailable` | Connection errors or missing endpoints. |
-
-Textual failures from the Wolfram server (e.g. `"Notebook not found"`) are wrapped in a `-32008` error to surface the message directly to the caller.
+`wolfram.py` exports `check_health`, which reuses `ready()` and returns `True` only when `ReadyQ` evaluates truthy. No other cross-endpoint orchestration is performed; higher-level flows (e.g. picking a kernel and polling transactions) are left to downstream agents.
 
 ---
 
-## 4) Transport Notes
+## 4) Testing Strategy
 
-- **STDIO:** Default FastMCP transport; ideal for embedding inside local tooling. One request is processed at a time.
-- **HTTP:** Optional FastMCP HTTP transport (`fastmcp run ... --transport http`). Keep the listener bound to `127.0.0.1` unless additional security (auth/TLS) is added.
-
----
-
-## 5) Implementation Highlights
-
-- `_http_get` centralises timeout handling and error translation for all helper endpoints.
-- `_parse_json_payload` guards against empty or malformed responses from the server.
-- `_expect_message` understands the simple string responses produced by mutation endpoints and raises `McpError` when an unexpected message is returned.
-- Notebook identifiers are normalised to snake_case keys before being surfaced to MCP clients.
+- Tests live in `tests/test_mathematica_mcp.py` and patch `httpx.AsyncClient` to provide deterministic responses.
+- Every tool exercised in the suite verifies both the JSON payload sent to the WLJS API and the wrapped `ToolResult` structure.
+- Error handling is validated by returning mocked 4xx/5xx responses and asserting the resulting `ToolError` or `check_health` fallback.
 
 ---
 
-## 6) Testing Strategy
+## 5) Future Enhancements
 
-- Mocked tests patch `httpx.AsyncClient` to provide deterministic responses for all tools.
-- Integration tests retain the existing `execute_mathematica` real-server probe; notebook helper endpoints can be exercised manually when `server.m` is running.
-- New tests cover success and error cases for notebook mutations to ensure textual failures propagate correctly.
-
+- Provide a helper tool that combines kernel discovery, transaction submission, and result polling to emulate the classic REPL.
+- Surface WLJS schema metadata (e.g. cell display types) in structured outputs for richer client rendering.
+- Add live integration tests gated behind an opt-in marker once a public WLJS bridge is available.
