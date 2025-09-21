@@ -264,6 +264,40 @@ async def test_alpha_request_wraps_query(httpx_mock, mcp_client: Client) -> None
     assert call["json"] == {"Query": "Derivative of x^2"}
 
 
+async def test_add_cell_rejects_non_ascii_input(httpx_mock, mcp_client: Client) -> None:
+    with pytest.raises(ToolError) as excinfo:
+        await mcp_client.call_tool(
+            "add_cell",
+            {"notebook_id": "nb-1", "data": "Hello \u2603"},
+        )
+
+    message = str(excinfo.value)
+    assert "ASCII" in message
+    assert "\u2603" in message or "☃" in message
+    assert "U+2603" in message
+    assert not httpx_mock.calls
+
+
+async def test_add_cells_batch_rejects_nested_non_ascii(httpx_mock, mcp_client: Client) -> None:
+    with pytest.raises(ToolError) as excinfo:
+        await mcp_client.call_tool(
+            "add_cells_batch",
+            {
+                "notebook_id": "nb-1",
+                "cells": [
+                    {"content": "Print[1]"},
+                    {"content": "Plot[Sin[x], {x, 0, \u03C0}]"},
+                ],
+            },
+        )
+
+    message = str(excinfo.value)
+    assert "ASCII" in message
+    assert "\u03C0" in message or "π" in message
+    assert "U+03C0" in message
+    assert not httpx_mock.calls
+
+
 async def test_list_api_routes_uses_get(httpx_mock, mcp_client: Client) -> None:
     httpx_mock.queue(MockResponse(json_data=["/api/kernels/"]))
 
